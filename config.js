@@ -2,18 +2,15 @@
  * Portfolio Contact Database Configuration
  * ----------------------------------------
  * Leave APPS_SCRIPT_URL empty ("") to use Chrome localStorage in JSON format.
- * Set APPS_SCRIPT_URL to your Google Apps Script /exec endpoint to use Google Sheets as the database.
+ * Set APPS_SCRIPT_URL to your deployed Google Apps Script /exec endpoint to use Google Sheets.
+ * Admin credentials for Google Sheets mode live strictly in Apps Script Script Properties.
  */
 window.PORTFOLIO_CONFIG = {
   APPS_SCRIPT_URL: "",
-  ADMIN_AUTH: {
-    username: "admin",
-    password: "admin123"
-  },
   STORAGE_KEYS: {
     THEME: "portfolio_theme_preference",
     RESPONSES_JSON: "portfolio_contact_responses_json",
-    APPS_SCRIPT_URL: "portfolio_apps_script_url",
-    ADMIN_LOGGED_IN: "portfolio_admin_authenticated"
+    ADMIN_TOKEN: "portfolio_admin_token",
+    LOCAL_AUTH: "portfolio_local_auth_hash"
   }
 };

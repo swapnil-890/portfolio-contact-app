@@ -6,8 +6,11 @@
 
   const state = {
     responses: loadResponsesFromLocalStorage(),
-    isAdmin: sessionStorage.getItem(KEYS.ADMIN_LOGGED_IN) === "true",
-    appsScriptUrl: (localStorage.getItem(KEYS.APPS_SCRIPT_URL) ?? CFG.APPS_SCRIPT_URL).trim()
+    adminToken: sessionStorage.getItem(KEYS.ADMIN_TOKEN) || "",
+    get isAdmin() {
+      return Boolean(this.adminToken);
+    },
+    appsScriptUrl: (CFG.APPS_SCRIPT_URL || "").trim()
   };
 
   const dom = {
@@ -33,19 +36,15 @@
     adminPass: document.getElementById("adminPass"),
     togglePassBtn: document.getElementById("togglePassBtn"),
     loginErrorMsg: document.getElementById("loginErrorMsg"),
+    adminLoginBtn: document.getElementById("adminLoginBtn"),
+    loginModeNote: document.getElementById("loginModeNote"),
     adminLogoutBtn: document.getElementById("adminLogoutBtn"),
 
     responseCount: document.getElementById("responseCount"),
     responsesSourceNote: document.getElementById("responsesSourceNote"),
     responsesList: document.getElementById("responsesList"),
     syncSheetsBtn: document.getElementById("syncSheetsBtn"),
-    sheetsSetupBtn: document.getElementById("sheetsSetupBtn"),
     viewJsonBtn: document.getElementById("viewJsonBtn"),
-
-    sheetsModal: document.getElementById("sheetsModal"),
-    appsScriptUrlInput: document.getElementById("appsScriptUrlInput"),
-    cancelSheetsModal: document.getElementById("cancelSheetsModal"),
-    saveSheetsModal: document.getElementById("saveSheetsModal"),
 
     jsonModal: document.getElementById("jsonModal"),
     jsonPreview: document.getElementById("jsonPreview"),
@@ -61,7 +60,7 @@
     updateAdminVisibility();
     bindListeners();
 
-    if (state.appsScriptUrl) {
+    if (state.appsScriptUrl && state.isAdmin) {
       fetchResponsesFromSheets();
     }
   }
@@ -114,29 +113,40 @@
   }
 
   function saveResponsesToLocalStorage() {
-    // Stored explicitly in JSON format in localStorage
     localStorage.setItem(KEYS.RESPONSES_JSON, JSON.stringify(state.responses));
   }
 
-  async function sendToGoogleSheets(entry) {
+  async function postToAppsScript(payload) {
     const res = await fetch(state.appsScriptUrl, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "submit", response: entry })
+      body: JSON.stringify(payload)
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    if (data && data.status === "error") throw new Error(data.message || "Apps Script error");
+    if (data && data.status === "error") {
+      if (data.code === "UNAUTHORIZED") {
+        expireSession();
+      }
+      throw new Error(data.message || "Apps Script error");
+    }
     return data;
   }
 
   async function fetchResponsesFromSheets() {
-    if (!state.appsScriptUrl) return;
+    if (!state.appsScriptUrl || !state.adminToken) return;
     try {
       const sep = state.appsScriptUrl.includes("?") ? "&" : "?";
-      const res = await fetch(`${state.appsScriptUrl}${sep}action=list&t=${Date.now()}`);
+      const url = `${state.appsScriptUrl}${sep}action=list&token=${encodeURIComponent(state.adminToken)}&t=${Date.now()}`;
+      const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (data && data.status === "error") {
+        if (data.code === "UNAUTHORIZED") {
+          expireSession();
+        }
+        throw new Error(data.message || "Unauthorized");
+      }
       if (data && Array.isArray(data.responses)) {
         const remoteIds = new Set(data.responses.map((r) => r.id));
         const pendingLocal = state.responses.filter((r) => !remoteIds.has(r.id) && r.source !== "Google Sheets");
@@ -210,7 +220,7 @@
 
     if (state.appsScriptUrl) {
       try {
-        await sendToGoogleSheets(entry);
+        await postToAppsScript({ action: "submit", response: entry });
         entry.source = "Google Sheets";
         saveResponsesToLocalStorage();
         if (state.isAdmin) renderResponses();
@@ -227,31 +237,87 @@
   }
 
   // =========================================================================
-  // Admin Login Show/Hide Scenario (CSS .is-hidden + JS)
+  // Admin Login Show/Hide Scenario (CSS .is-hidden + JS, No Hardcoded Passwords)
   // =========================================================================
-  function handleAdminLogin(e) {
+  async function hashCredential(username, password) {
+    const raw = `${username.trim().toLowerCase()}:${password}`;
+    if (window.crypto && window.crypto.subtle) {
+      const buf = new TextEncoder().encode(raw);
+      const digest = await window.crypto.subtle.digest("SHA-256", buf);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `fnv-${(h >>> 0).toString(16)}`;
+  }
+
+  function expireSession() {
+    state.adminToken = "";
+    sessionStorage.removeItem(KEYS.ADMIN_TOKEN);
+    updateAdminVisibility();
+  }
+
+  async function handleAdminLogin(e) {
     e.preventDefault();
     const u = dom.adminUser.value.trim();
     const p = dom.adminPass.value;
 
-    if (u === CFG.ADMIN_AUTH.username && p === CFG.ADMIN_AUTH.password) {
-      state.isAdmin = true;
-      sessionStorage.setItem(KEYS.ADMIN_LOGGED_IN, "true");
-      dom.loginErrorMsg.textContent = "";
-      dom.adminLoginForm.reset();
-      updateAdminVisibility();
+    if (u.length < 2 || p.length < 4) {
+      dom.loginErrorMsg.textContent = "Enter a username (min 2 chars) and password (min 4 chars).";
+      return;
+    }
+
+    dom.adminLoginBtn.disabled = true;
+    dom.loginErrorMsg.textContent = "";
+
+    try {
       if (state.appsScriptUrl) {
-        fetchResponsesFromSheets();
+        const res = await postToAppsScript({ action: "login", username: u, password: p });
+        state.adminToken = res.token;
+        sessionStorage.setItem(KEYS.ADMIN_TOKEN, state.adminToken);
+        dom.adminLoginForm.reset();
+        updateAdminVisibility();
+        await fetchResponsesFromSheets();
+      } else {
+        const digest = await hashCredential(u, p);
+        const existingHash = localStorage.getItem(KEYS.LOCAL_AUTH);
+        if (!existingHash) {
+          localStorage.setItem(KEYS.LOCAL_AUTH, digest);
+          state.adminToken = `local-${Date.now()}`;
+          sessionStorage.setItem(KEYS.ADMIN_TOKEN, state.adminToken);
+          dom.adminLoginForm.reset();
+          updateAdminVisibility();
+        } else if (digest === existingHash) {
+          state.adminToken = `local-${Date.now()}`;
+          sessionStorage.setItem(KEYS.ADMIN_TOKEN, state.adminToken);
+          dom.adminLoginForm.reset();
+          updateAdminVisibility();
+        } else {
+          dom.loginErrorMsg.textContent = "Invalid local admin credentials for this browser.";
+        }
       }
-    } else {
-      dom.loginErrorMsg.textContent = "Invalid credentials. Use admin / admin123.";
+    } catch (err) {
+      dom.loginErrorMsg.textContent = err.message || "Authentication failed.";
+    } finally {
+      dom.adminLoginBtn.disabled = false;
     }
   }
 
-  function handleAdminLogout() {
-    state.isAdmin = false;
-    sessionStorage.removeItem(KEYS.ADMIN_LOGGED_IN);
-    updateAdminVisibility();
+  async function handleAdminLogout() {
+    const token = state.adminToken;
+    expireSession();
+    if (state.appsScriptUrl && token) {
+      try {
+        await postToAppsScript({ action: "logout", token });
+      } catch {
+        // Best-effort token invalidation
+      }
+    }
   }
 
   function updateAdminVisibility() {
@@ -263,6 +329,22 @@
     } else {
       dom.userResponsesSection.classList.add("is-hidden");
       dom.adminLoginSection.classList.remove("is-hidden");
+      updateLoginModeNote();
+    }
+  }
+
+  function updateLoginModeNote() {
+    if (state.appsScriptUrl) {
+      dom.loginModeNote.textContent = "Verified against Google Apps Script Script Properties.";
+      dom.adminLoginBtn.textContent = "Log In";
+    } else if (!localStorage.getItem(KEYS.LOCAL_AUTH)) {
+      dom.loginModeNote.textContent =
+        "Local Preview Mode: choose a username & passcode (min 4 chars) to initialize browser admin access.";
+      dom.adminLoginBtn.textContent = "Set Local Passcode & Log In";
+    } else {
+      dom.loginModeNote.textContent =
+        "Local Preview Mode: sign in with the admin passcode you configured for this browser.";
+      dom.adminLoginBtn.textContent = "Log In";
     }
   }
 
@@ -307,7 +389,7 @@
   function updateDbIndicators() {
     dom.activeDbLabel.textContent = state.appsScriptUrl
       ? "Google Sheets via Apps Script (with localStorage JSON optimistic cache)"
-      : "Chrome localStorage (JSON format) — configure Apps Script URL in Admin to switch to Google Sheets";
+      : "Chrome localStorage (JSON format) — set APPS_SCRIPT_URL in config.js to switch to Google Sheets";
   }
 
   function bindListeners() {
@@ -326,13 +408,29 @@
       dom.togglePassBtn.textContent = isHidden ? "Hide" : "Show";
     });
 
-    dom.responsesList.addEventListener("click", (e) => {
+    dom.responsesList.addEventListener("click", async (e) => {
       const btn = e.target.closest(".delete-resp-btn");
       if (!btn) return;
       const id = btn.getAttribute("data-id");
-      state.responses = state.responses.filter((r) => r.id !== id);
+      const idx = state.responses.findIndex((r) => r.id === id);
+      if (idx === -1) return;
+
+      const removed = state.responses[idx];
+      // Optimistic delete
+      state.responses.splice(idx, 1);
       saveResponsesToLocalStorage();
       renderResponses();
+
+      if (state.appsScriptUrl && removed.source === "Google Sheets") {
+        try {
+          await postToAppsScript({ action: "delete", token: state.adminToken, id });
+        } catch (err) {
+          state.responses.splice(idx, 0, removed);
+          saveResponsesToLocalStorage();
+          renderResponses();
+          dom.responsesSourceNote.textContent = `Delete failed on Google Sheets: ${err.message}`;
+        }
+      }
     });
 
     dom.syncSheetsBtn.addEventListener("click", () => {
@@ -340,27 +438,6 @@
         fetchResponsesFromSheets();
       } else {
         state.responses = loadResponsesFromLocalStorage();
-        renderResponses();
-      }
-    });
-
-    dom.sheetsSetupBtn.addEventListener("click", () => {
-      dom.appsScriptUrlInput.value = state.appsScriptUrl;
-      dom.sheetsModal.classList.remove("is-hidden");
-    });
-
-    dom.cancelSheetsModal.addEventListener("click", () => {
-      dom.sheetsModal.classList.add("is-hidden");
-    });
-
-    dom.saveSheetsModal.addEventListener("click", () => {
-      state.appsScriptUrl = dom.appsScriptUrlInput.value.trim();
-      localStorage.setItem(KEYS.APPS_SCRIPT_URL, state.appsScriptUrl);
-      dom.sheetsModal.classList.add("is-hidden");
-      updateDbIndicators();
-      if (state.appsScriptUrl) {
-        fetchResponsesFromSheets();
-      } else {
         renderResponses();
       }
     });
